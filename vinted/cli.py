@@ -50,7 +50,8 @@ def cmd_whoami(_a) -> None:
     uid = c.env.get("VINTED_USER_ID") or _jwt_sub(c.env.get("VINTED_ACCESS_TOKEN_WEB", ""))
     r = c.get(f"{c.base}/users/{uid}", timeout=30)
     if r.status_code != 200:
-        sys.exit(f"not authenticated ({r.status_code}). Re-import tokens: `vinted auth import`.")
+        why = f"\n{c.last_refresh_error}" if r.status_code == 401 and c.last_refresh_error else ""
+        sys.exit(f"not authenticated ({r.status_code}). Re-import tokens: `vinted auth import`.{why}")
     u = r.json().get("user", {})
     print(f"Logged in as {u.get('login')} (id {u.get('id')}, {u.get('country_code')})")
 
@@ -239,6 +240,10 @@ def cmd_auth_import(a) -> None:
     target = env_file()
     update_env(values, target)
     print(f"Wrote {len(values)} value(s) to {target}: {', '.join(sorted(values))}")
+    if "VINTED_REFRESH_TOKEN_WEB" not in values:
+        print("Warning: no refresh_token_web cookie in that cURL: the refresh token already in "
+              "the settings file is kept, and once the access token expires (about 2 hours) the "
+              "session can be renewed only if that one still works.")
     print("Verifying...")
     cmd_whoami(None)
 

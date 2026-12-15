@@ -10,6 +10,8 @@ was the missing x-csrf-token header.
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import json
 import time
 import threading
@@ -89,6 +91,33 @@ def _when(value: Any) -> Optional[datetime]:
         return None
 
 
+# Session cookies kept in the settings file (cookie name, env key).
+_TOKEN_COOKIES = (
+    ("access_token_web", "VINTED_ACCESS_TOKEN_WEB"),
+    ("refresh_token_web", "VINTED_REFRESH_TOKEN_WEB"),
+    ("_vinted_fr_session", "VINTED_COOKIE_VINTED_SESSION"),
+)
+_REFRESH_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _env_lock(env_path: Path):
+    """Exclusive lock for a token refresh, across threads and processes
+    (flock on "<settings file>.lock"; threads only if it can't be created)."""
+    with _REFRESH_LOCK:
+        try:
+            f = open(f"{Path(env_path).expanduser()}.lock", "a")
+        except OSError:
+            yield
+            return
+        with f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+
 def _order_items(tx: dict[str, Any]) -> list[tuple[int, Optional[float]]]:
     """(item id, listing price) for each item of a transaction's order, in
     order.item_ids order; the price is None when the transaction doesn't report it."""
@@ -164,10 +193,54 @@ class VintedClient:
         # transaction_id -> (item id, listing price) for each item in that order;
         # transactions never change.
         self._tx_items: dict[int, list[tuple[int, Optional[float]]]] = {}
+        # Why the last token refresh failed, if it did (see refresh).
+        self.last_refresh_error: Optional[str] = None
 
     # ---- auth / requests --------------------------------------------------
+    def _set_cookie(self, name: str, value: str) -> None:
+        """Keep a single cookie `name`: the jar may hold the one from .env (no
+        domain) and the ones Vinted set, and every copy would be sent."""
+        for ck in [ck for ck in self.session.cookies.jar if ck.name == name]:
+            try:
+                self.session.cookies.jar.clear(ck.domain, ck.path, ck.name)
+            except KeyError:
+                pass
+        # www.* and api.* (messaging) both need it
+        self.session.cookies.set(name, value, domain=f".vinted.{self.domain}")
+
+    def _use_tokens(self, values: dict[str, str]) -> None:
+        """Switch this client to the given tokens (env keys)."""
+        self.env.update(values)
+        if values.get("VINTED_ACCESS_TOKEN_WEB"):
+            self.access = values["VINTED_ACCESS_TOKEN_WEB"]
+            self.session.headers["authorization"] = f"Bearer {self.access}"
+        for ck, key in _TOKEN_COOKIES:
+            if values.get(key):
+                self._set_cookie(ck, values[key])
+
     def refresh(self) -> bool:
-        """Mint a fresh access token from the refresh token; persist to env_path."""
+        """Mint a fresh access token from the refresh token; persist to env_path.
+
+        Vinted rotates the refresh token at every refresh and the old one stops
+        working, so refreshes are serialized across threads and processes (a
+        lock file next to env_path) and, before asking Vinted, the settings file
+        is read again: if another client has already refreshed (its access token
+        differs from ours), its tokens are used instead. On failure the reason is
+        kept in `last_refresh_error` and reported by the next 401 error."""
+        with _env_lock(self.env_path):
+            try:
+                saved = load_env(self.env_path)
+            except Exception:  # noqa: BLE001
+                saved = {}
+            fresh = saved.get("VINTED_ACCESS_TOKEN_WEB")
+            if fresh and fresh != self.access:
+                self._use_tokens({k: saved[k] for _, k in _TOKEN_COOKIES if saved.get(k)}
+                                 | {"VINTED_ACCESS_TOKEN_WEB": fresh})
+                self.last_refresh_error = None
+                return True
+            return self._refresh_locked()
+
+    def _refresh_locked(self) -> bool:
         # The refresh endpoint rejects the request ("Authorization failed") when
         # it carries the expired access token as a Bearer header, as the browser
         # never does. Drop it for this call only; the cookies are enough.
@@ -177,39 +250,32 @@ class VintedClient:
                 f"https://{self.host}/web/api/auth/refresh",
                 headers={"accept": "application/json"}, timeout=30,
             )
-        except Exception:  # noqa: BLE001
-            r = None
-        if r is None or r.status_code != 200:
-            if bearer is not None:
-                self.session.headers["authorization"] = bearer
-            return False
-        try:
-            new_access = r.json().get("access_token")
-        except Exception:  # noqa: BLE001
-            new_access = None
+        except Exception as e:  # noqa: BLE001
+            r, self.last_refresh_error = None, f"token refresh failed: {e}"
+        new_access = None
+        if r is not None:
+            try:
+                new_access = r.json().get("access_token") if r.status_code == 200 else None
+            except Exception:  # noqa: BLE001
+                new_access = None
+            if not new_access:
+                self.last_refresh_error = f"token refresh -> {r.status_code}: {r.text[:200]}"
         if not new_access:
             if bearer is not None:
                 self.session.headers["authorization"] = bearer
             return False
-        self.access = new_access
-        self.session.headers["authorization"] = f"Bearer {new_access}"
-        self.session.cookies.set("access_token_web", new_access, domain=self.host)
         values = {"VINTED_ACCESS_TOKEN_WEB": new_access}
-        for ck, key in (
-            ("refresh_token_web", "VINTED_REFRESH_TOKEN_WEB"),
-            ("datadome", "VINTED_COOKIE_DATADOME"),
-            ("_vinted_fr_session", "VINTED_COOKIE_VINTED_SESSION"),
-        ):
-            try:
-                v = self.session.cookies.get(ck)
-            except Exception:  # noqa: BLE001
-                v = None
-            if v:
-                values[key] = v
+        for ck, key in _TOKEN_COOKIES[1:] + (("datadome", "VINTED_COOKIE_DATADOME"),):
+            # the newest copy: the one Vinted just set, not the one from .env
+            found = [c.value for c in self.session.cookies.jar if c.name == ck and c.domain]
+            if found:
+                values[key] = found[-1]
+        self._use_tokens(values)
+        self.last_refresh_error = None
         try:
             update_env(values, self.env_path)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            self.last_refresh_error = f"token refreshed but not saved to {self.env_path}: {e}"
         return True
 
     def _wait_turn(self) -> None:
@@ -243,7 +309,8 @@ class VintedClient:
     # ---- internal ---------------------------------------------------------
     def _json(self, r, what: str) -> dict[str, Any]:
         if r.status_code != 200:
-            raise VintedError(f"{what} -> {r.status_code}: {r.text[:300]}")
+            why = f" ({self.last_refresh_error})" if r.status_code == 401 and self.last_refresh_error else ""
+            raise VintedError(f"{what} -> {r.status_code}: {r.text[:300]}{why}")
         try:
             return r.json()
         except Exception as e:  # noqa: BLE001
