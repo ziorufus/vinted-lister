@@ -130,15 +130,19 @@ for the whole set: each item gets a share proportional to its listing price
 (e.g. `10918455820=5.47,10919496246=2.43 (bundle)` for 9 € + 4 € sold at 7.90 €).
 Vinted credits the seller only once the buyer confirms receipt: the
 transaction is then `is_completed` (status 450). Orders are read from the
-inbox (`/inbox`, then `/conversations/{id}` for the transaction): the old
-`/my_orders` endpoint answers 404 since November 2026. Only the transaction
+inbox of the messaging service (`https://api.vinted.<domain>/messaging/main/inbox`,
+paged by cursor, then `/messaging/main/conversations/{uuid}` for the transaction
+id and `/api/v2/transactions/{id}` for the order): `/my_orders` answers 404 since
+November 2026, `/api/v2/inbox` and `/api/v2/conversations/{id}` since December
+2026. Only the transaction
 status tells a sale (200-499; 230 sold, 450 completed): an offer (1) and an
 item bought by someone else (500) also have a `purchase_id`. Every order event
 (sold, shipped, delivered, receipt confirmed) updates its conversation, so
 `client.sales_since(since)` reads only the conversations updated after the
 previous call and reports each sale per item (`Sale.completed`,
-`Sale.completed_at`, `Sale.conversation_id`); `client.conversation_sales(id)`
-reads one conversation again. Set `client.min_interval` (seconds) to space
+`Sale.completed_at`, `Sale.transaction_id`, `Sale.conversation_id`);
+`client.transaction_sales(id)` reads one order again (one request),
+`client.conversation_sales(uuid)` one conversation. Set `client.min_interval` (seconds) to space
 the requests; `vinted sold` waits 1 s between them (`--interval`).
 
 Extra dynamic attributes (e.g. a book's `language_book`) are passed with

@@ -417,15 +417,16 @@ def cmd_sold(a) -> None:
     # Only order data: never prints buyer details or messages.
     c = _client()
     c.min_interval = a.interval
-    shown, page, pages = 0, 1, 1
-    while shown < a.limit and page <= pages:
-        convs, pages = c.inbox(page=page, per_page=100)
+    shown, cursor = 0, None
+    while shown < a.limit:
+        convs, cursor = c.inbox(cursor)
         for conv in convs:
             if shown >= a.limit:
                 break
             try:
-                detail = c.get_conversation(conv["id"])
-                sales = c._conversation_sales(detail)
+                tid = c.conversation_transaction_id(c.get_conversation(conv["id"]))
+                tx = c.get_transaction(tid) if tid is not None else {}
+                sales = c._transaction_sales(tx, conversation_id=conv["id"]) if tx else {}
             except (VintedError, TypeError, ValueError) as e:
                 print(f"{str(conv.get('updated_at') or '')[:10]}\t?\t?\terror: {e}\t")
                 shown += 1
@@ -439,10 +440,11 @@ def cmd_sold(a) -> None:
             total = first.bundle_total if first.bundle_total is not None else first.amount
             status = f"completed {str(first.completed_at or '')[:10]}".strip() if first.completed else "in progress"
             day = str(conv.get("updated_at") or "")[:10]
-            title = (detail.get("transaction") or {}).get("item_title") or ""
+            title = tx.get("item_title") or ""
             print(f"{day}\t{item}\t{total:.2f}\t{status}\t{title[:48]}")
             shown += 1
-        page += 1
+        if cursor is None:
+            break
 
 
 def cmd_delete(a) -> None:

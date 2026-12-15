@@ -39,8 +39,9 @@ class Sale(NamedTuple):
     `completed` is True once the buyer has confirmed receipt (transaction
     `is_completed`, status 450; a sale is status 200-499, see SALE_STATUSES): only then does Vinted credit the seller.
     `completed_at` is when that happened (the transaction's status_updated_at,
-    ISO 8601), if known. `transaction_id` and `conversation_id` identify the
-    order (read again with VintedClient.conversation_sales).
+    ISO 8601), if known. `transaction_id` identifies the order (read it again
+    with VintedClient.transaction_sales); `conversation_id` is its conversation
+    with the buyer (a UUID string since December 2026, an int before).
     """
 
     amount: float
@@ -49,7 +50,7 @@ class Sale(NamedTuple):
     completed: bool = False
     completed_at: Optional[str] = None
     transaction_id: Optional[int] = None
-    conversation_id: Optional[int] = None
+    conversation_id: Optional[str] = None
 
     @property
     def is_bundle(self) -> bool:
@@ -86,6 +87,22 @@ def _when(value: Any) -> Optional[datetime]:
         return datetime.fromisoformat(str(value))
     except ValueError:
         return None
+
+
+def _order_items(tx: dict[str, Any]) -> list[tuple[int, Optional[float]]]:
+    """(item id, listing price) for each item of a transaction's order, in
+    order.item_ids order; the price is None when the transaction doesn't report it."""
+    order = tx.get("order") or {}
+    listed: dict[int, Optional[float]] = {}
+    for it in order.get("items") or []:
+        try:
+            listed[int(it["id"])] = float((it.get("price") or {}).get("amount"))
+        except (KeyError, TypeError, ValueError):
+            continue
+    ids = [int(i) for i in order.get("item_ids") or []] or list(listed)
+    if not ids and tx.get("item_id"):
+        ids = [int(tx["item_id"])]
+    return [(i, listed.get(i)) for i in ids]
 
 
 class VintedClient:
@@ -548,25 +565,58 @@ class VintedClient:
         return data if isinstance(data, dict) else {}
 
     # ---- sold orders --------------------------------------------------------
-    def inbox(self, page: int = 1, per_page: int = 100) -> tuple[list[dict[str, Any]], int]:
-        """One page of conversations, most recently updated first, and the number
-        of pages. Each has id, description (a preview of the last message, not the
-        item title), item_count, updated_at, but not the transaction: use
-        get_conversation for that."""
-        r = self.get(f"{self.base}/inbox", params={"page": page, "per_page": per_page}, timeout=30)
+    # Since December 2026 the inbox is on the messaging service
+    # (market.messaging_url): /api/v2/inbox and /api/v2/conversations/{id} answer
+    # 404. Conversation ids are UUIDs, the inbox is paged by cursor, and a
+    # conversation no longer carries its transaction, only its id: the order
+    # (status, side, offer, fees, items) is read with get_transaction.
+    def inbox(
+        self, cursor: Optional[dict[str, str]] = None
+    ) -> tuple[list[dict[str, Any]], Optional[dict[str, str]]]:
+        """One page of conversations (20), most recent activity first, and the
+        cursor of the next page (None after the last). Each has id (UUID),
+        conversation_type ("order", "inquiry", ...), data.inventory_items (item
+        ids and titles) and last_message, but not the transaction: use
+        get_conversation for that. `updated_at` is added here: the time of the
+        last message (every order event is a message in the conversation)."""
+        params = {k: v for k, v in (cursor or {}).items() if v}
+        r = self.get(f"{self.market.messaging_url}/inbox", params=params, timeout=30)
         data = self._json(r, "inbox")
-        pages = (data.get("pagination") or {}).get("total_pages") or 1
-        return data.get("conversations") or [], int(pages)
+        convs = data.get("conversations") or []
+        for c in convs:
+            if not c.get("updated_at"):
+                c["updated_at"] = (c.get("last_message") or {}).get("created_at") or c.get("created_at")
+        pag = data.get("pagination") or {}
+        nxt = None
+        if pag.get("has_next") and pag.get("next_cursor"):
+            nxt = {
+                "next_cursor": pag["next_cursor"],
+                "next_cursor_temp": (data.get("pagination_temp") or {}).get("next_cursor"),
+            }
+        return convs, nxt
 
-    def get_conversation(self, conversation_id: int) -> dict[str, Any]:
-        """Conversation detail: messages and the transaction (item_ids, status,
-        is_completed, offer_price, ...), if any."""
-        r = self.get(f"{self.base}/conversations/{conversation_id}", timeout=30)
+    def get_conversation(self, conversation_id: str) -> dict[str, Any]:
+        """Conversation detail: messages and, in data, the id of its transaction
+        (order_id for an order, transaction_id for an inquiry), if any."""
+        r = self.get(f"{self.market.messaging_url}/conversations/{conversation_id}", timeout=30)
         data = self._json(r, "get_conversation")
         return data.get("conversation", data)
 
+    @staticmethod
+    def conversation_transaction_id(conv: dict[str, Any]) -> Optional[int]:
+        """Transaction id of a conversation detail (get_conversation), if any."""
+        data = conv.get("data") or {}
+        for key in ("order_id", "transaction_id", "escrow_order_id"):
+            try:
+                return int(data[key])
+            except (KeyError, TypeError, ValueError):
+                continue
+        return None
+
     def get_transaction(self, transaction_id: int) -> dict[str, Any]:
-        """Transaction detail (order.item_ids, offer, fees, status_title, ...)."""
+        """Transaction detail: status, user_side, offer.price, service_fee,
+        total_amount_without_tax, status_updated_at, user_msg_thread_id (the
+        conversation), order (item_ids, items with listing prices), ..."""
         r = self.get(f"{self.base}/transactions/{transaction_id}", timeout=30)
         data = self._json(r, "get_transaction")
         return data.get("transaction", data)
@@ -577,15 +627,7 @@ class VintedClient:
         transaction doesn't report it."""
         tid = int(transaction_id)
         if tid not in self._tx_items:
-            order = self.get_transaction(tid).get("order") or {}
-            listed: dict[int, Optional[float]] = {}
-            for it in order.get("items") or []:
-                try:
-                    listed[int(it["id"])] = float((it.get("price") or {}).get("amount"))
-                except (KeyError, TypeError, ValueError):
-                    continue
-            ids = [int(i) for i in order.get("item_ids") or []] or list(listed)
-            self._tx_items[tid] = [(i, listed.get(i)) for i in ids]
+            self._tx_items[tid] = _order_items(self.get_transaction(tid))
         return self._tx_items[tid]
 
     def transaction_item_ids(self, transaction_id: int) -> list[int]:
@@ -613,20 +655,24 @@ class VintedClient:
         shares = split_amount(total, [p for _, p in items])
         return {} if shares is None else {i: s for (i, _), s in zip(items, shares)}
 
-    def _conversation_sales(self, conv: dict[str, Any], wanted=None) -> dict[int, Sale]:
-        """Sales in a conversation's transaction, if it is a purchase of one of our
-        items. With `wanted`, only conversations holding one of those item ids are
-        looked at (the others cost no further request)."""
-        tx = conv.get("transaction") or {}
-        tid = tx.get("id")
-        ids = [int(i) for i in tx.get("item_ids") or []] or ([int(tx["item_id"])] if tx.get("item_id") else [])
-        if tid is None or not ids or tx.get("current_user_side") != "seller":
+    def _transaction_sales(self, tx: dict[str, Any], wanted=None, conversation_id=None) -> dict[int, Sale]:
+        """Sales in a transaction (get_transaction), if it is a purchase of our
+        items. With `wanted`, only transactions holding one of those item ids."""
+        try:
+            tid = int(tx["id"])
+        except (KeyError, TypeError, ValueError):
             return {}
-        if not _is_sale(tx):
+        if (tx.get("user_side") or tx.get("current_user_side")) != "seller" or not _is_sale(tx):
             return {}
-        if wanted is not None and not any(i in wanted for i in ids):
+        items = _order_items(tx)
+        if items:
+            self._tx_items.setdefault(tid, items)
+        ids = [i for i, _ in items]
+        if not ids or (wanted is not None and not any(i in wanted for i in ids)):
             return {}
-        total = _money(tx.get("offer_price"))
+        total = _money((tx.get("offer") or {}).get("price"))
+        if total is None:
+            total = _money(tx.get("offer_price"))
         if total is None:
             paid, fee = _money(tx.get("total_amount_without_tax")), _money(tx.get("service_fee"))
             total = round(paid - (fee or 0), 2) if paid is not None else None
@@ -638,20 +684,40 @@ class VintedClient:
         if not amounts:
             return {}
         completed = bool(tx.get("is_completed")) or int(tx["status"]) == COMPLETED_STATUS
-        completed_at = None
-        if completed:
-            try:
-                completed_at = self.get_transaction(tid).get("status_updated_at")
-            except VintedError:
-                pass
+        completed_at = tx.get("status_updated_at") if completed else None
+        conv_id = conversation_id or tx.get("user_msg_thread_id")
         return {
-            i: Sale(a, len(amounts), round(sum(amounts.values()), 2), completed, completed_at, int(tid), conv.get("id"))
+            i: Sale(a, len(amounts), round(sum(amounts.values()), 2), completed, completed_at, tid, conv_id)
             for i, a in amounts.items()
         }
 
-    def conversation_sales(self, conversation_id: int, wanted=None) -> dict[int, Sale]:
-        """Sales (per item id) in one conversation, read again: see sales_since."""
-        return self._conversation_sales(self.get_conversation(conversation_id), wanted)
+    def transaction_sales(self, transaction_id: int, wanted=None) -> dict[int, Sale]:
+        """Sales (per item id) in one transaction (Sale.transaction_id), read
+        again: one request."""
+        return self._transaction_sales(self.get_transaction(transaction_id), wanted)
+
+    def _conversation_sales(self, conv: dict[str, Any], wanted=None) -> dict[int, Sale]:
+        """Sales in an inbox conversation. With `wanted`, conversations about
+        none of those item ids cost no request; the others cost two (the
+        conversation, for the transaction id, and the transaction)."""
+        if wanted is not None:
+            listed = []
+            for it in (conv.get("data") or {}).get("inventory_items") or []:
+                try:
+                    listed.append(int(it["id"]))
+                except (KeyError, TypeError, ValueError):
+                    continue
+            if listed and not any(i in wanted for i in listed):
+                return {}
+        return self.conversation_sales(conv["id"], wanted)
+
+    def conversation_sales(self, conversation_id: str, wanted=None) -> dict[int, Sale]:
+        """Sales (per item id) in one conversation, read again: see sales_since.
+        Knowing the transaction, transaction_sales costs one request less."""
+        tid = self.conversation_transaction_id(self.get_conversation(conversation_id))
+        if tid is None:
+            return {}
+        return self._transaction_sales(self.get_transaction(tid), wanted, conversation_id)
 
     def sales_since(
         self, since: Optional[str] = None, wanted=None, max_conversations: int = 50
@@ -661,8 +727,9 @@ class VintedClient:
         A conversation is updated by every event of its order (sold, shipped,
         delivered, buyer confirmed receipt), so reading only those updated since
         the previous call is enough to follow every sale. Requests: one inbox
-        page per 100 updated conversations, one per conversation, plus one per
-        bundle (listing prices) and per completed purchase (completion date).
+        page per 20 updated conversations, two per conversation (conversation and
+        transaction; none for those about items not in `wanted`), plus one per
+        bundle (listing prices).
 
         Conversations are read oldest first, at most `max_conversations` (never
         splitting ones updated at the same second). Returns the sales per item
@@ -672,22 +739,21 @@ class VintedClient:
         """
         after = _when(since) if since else None
         new: list[dict[str, Any]] = []
-        page, pages = 1, 1
-        while page <= pages:
-            convs, pages = self.inbox(page=page, per_page=100)
+        cursor: Optional[dict[str, str]] = None
+        while True:
+            convs, cursor = self.inbox(cursor)
             fresh = [c for c in convs if after is None or (_when(c.get("updated_at")) or after) > after]
             new += fresh
-            if not convs or len(fresh) < len(convs):
+            if cursor is None or not convs or len(fresh) < len(convs):
                 break  # newest first: the rest is older than `since`
-            page += 1
         new.sort(key=lambda c: _when(c.get("updated_at")) or datetime.min.replace(tzinfo=timezone.utc))
         cut = min(len(new), max(1, max_conversations))
-        while 0 < cut < len(new) and new[cut].get("updated_at") == new[cut - 1].get("updated_at"):
+        while 0 < cut < len(new) and _when(new[cut].get("updated_at")) == _when(new[cut - 1].get("updated_at")):
             cut += 1
         found: dict[int, Sale] = {}
         mark = since
         for conv in new[:cut]:
-            found.update(self.conversation_sales(conv["id"], wanted))
+            found.update(self._conversation_sales(conv, wanted))
             mark = conv.get("updated_at") or mark
         return found, mark, cut < len(new)
 

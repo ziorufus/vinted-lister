@@ -140,6 +140,12 @@ class Market:
         """Catalogue search service (separate api.* host, not /api/v2)."""
         return f"https://api.vinted.{self.domain}/svc-catalogue/items"
 
+    @property
+    def messaging_url(self) -> str:
+        """Messaging service: inbox and conversations (api.* host, since December
+        2026; /api/v2/inbox and /api/v2/conversations/{id} answer 404)."""
+        return f"https://api.vinted.{self.domain}/messaging/main"
+
     def item_url(self, item_id, edit: bool = False) -> str:
         return f"https://{self.host}/items/{item_id}" + ("/edit" if edit else "")
 
