@@ -208,6 +208,12 @@ class VintedClient:
         # www.* and api.* (messaging) both need it
         self.session.cookies.set(name, value, domain=f".vinted.{self.domain}")
 
+    def _new_cookie(self, name: str) -> Optional[str]:
+        """Value of cookie `name` as Vinted last set it (the copies loaded from
+        .env have no domain), if any."""
+        found = [c.value for c in self.session.cookies.jar if c.name == name and c.domain and c.value]
+        return found[-1] if found else None
+
     def _use_tokens(self, values: dict[str, str]) -> None:
         """Switch this client to the given tokens (env keys)."""
         self.env.update(values)
@@ -253,11 +259,18 @@ class VintedClient:
         except Exception as e:  # noqa: BLE001
             r, self.last_refresh_error = None, f"token refresh failed: {e}"
         new_access = None
-        if r is not None:
+        if r is not None and r.status_code == 200:
             try:
-                new_access = r.json().get("access_token") if r.status_code == 200 else None
+                body = r.json()
             except Exception:  # noqa: BLE001
-                new_access = None
+                body = {}
+            if isinstance(body, dict) and not body.get("errors"):
+                # Like the site, which reads nothing from the body: the new
+                # tokens come as Set-Cookie (the body's access_token, when there
+                # is one, is the same).
+                cookie = self._new_cookie("access_token_web")
+                new_access = body.get("access_token") or (cookie if cookie != self.access else None)
+        if r is not None:
             if not new_access:
                 self.last_refresh_error = f"token refresh -> {r.status_code}: {r.text[:200]}"
         if not new_access:
@@ -266,10 +279,9 @@ class VintedClient:
             return False
         values = {"VINTED_ACCESS_TOKEN_WEB": new_access}
         for ck, key in _TOKEN_COOKIES[1:] + (("datadome", "VINTED_COOKIE_DATADOME"),):
-            # the newest copy: the one Vinted just set, not the one from .env
-            found = [c.value for c in self.session.cookies.jar if c.name == ck and c.domain]
-            if found:
-                values[key] = found[-1]
+            v = self._new_cookie(ck)
+            if v:
+                values[key] = v
         self._use_tokens(values)
         self.last_refresh_error = None
         try:
